@@ -46,7 +46,7 @@ def extract_shortcode_hint(url: str) -> str | None:
         return None
 
     parts = [p for p in parsed.path.split("/") if p]
-    if len(parts) >= 2 and parts[0].lower() in {"p", "reel", "tv"}:
+    if len(parts) >= 2 and parts[0].lower() in {"p", "reel", "reels", "tv"}:
         code = parts[1].strip()
         if SHORTCODE_PATTERN.match(code):
             return code
@@ -191,6 +191,35 @@ async def _fetch_media_info(shortcode: str) -> dict[str, Any] | None:
         if isinstance(items, list) and items and isinstance(items[0], dict):
             return items[0]
     return None
+
+
+async def _fetch_profile_info(username: str) -> dict[str, Any] | None:
+    handle = (username or "").strip().lstrip("@")
+    if not handle:
+        return None
+    headers = {
+        **_headers(),
+        "X-IG-App-ID": "936619743392459",
+        "Accept": "*/*",
+        "Referer": f"https://www.instagram.com/{handle}/",
+    }
+    endpoint = f"https://www.instagram.com/api/v1/users/web_profile_info/?username={quote(handle, safe='')}"
+    timeout = httpx.Timeout(15.0, connect=8.0)
+    try:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+            response = await client.get(endpoint, headers=headers)
+    except Exception:
+        return None
+    if response.status_code != 200:
+        return None
+    try:
+        payload = response.json()
+    except Exception:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    user = (payload.get("data") or {}).get("user")
+    return user if isinstance(user, dict) else None
 
 
 def _to_int(value: Any) -> int | None:
@@ -586,6 +615,8 @@ async def extract_public_post(url: str) -> dict[str, Any]:
     author_id = None
     author_username = None
     author_url = None
+    author_followers = None
+    author_posts = None
 
     owner_match = re.search(r'"owner"\s*:\s*\{"id":"(\d+)","username":"([^"]+)"', html)
     if owner_match:
@@ -615,11 +646,29 @@ async def extract_public_post(url: str) -> dict[str, Any]:
                 author_username = str(user.get("username") or "").strip() or None
             if not author_url and author_username:
                 author_url = f"https://www.instagram.com/{author_username}/"
+            if author_followers is None:
+                author_followers = _to_int(user.get("follower_count"))
+            if author_posts is None:
+                author_posts = _to_int(user.get("media_count"))
 
     if not author_username:
         author_username = _extract_author_hint(author_url or "") or _extract_author_hint(resolved_url) or _extract_author_hint(validated_url)
     if not author_url and author_username:
         author_url = f"https://www.instagram.com/{author_username}/"
+
+    if author_username and (author_followers is None or author_posts is None or not author_id):
+        profile_user = await _fetch_profile_info(author_username)
+        if isinstance(profile_user, dict):
+            if not author_id:
+                author_id = str(profile_user.get("id") or profile_user.get("pk") or "").strip() or None
+            if not author_username:
+                author_username = str(profile_user.get("username") or "").strip() or None
+            if not author_url and author_username:
+                author_url = f"https://www.instagram.com/{author_username}/"
+            if author_followers is None:
+                author_followers = _to_int(((profile_user.get("edge_followed_by") or {}).get("count")))
+            if author_posts is None:
+                author_posts = _to_int(((profile_user.get("edge_owner_to_timeline_media") or {}).get("count")))
 
     quality = _quality_score(shortcode, title, description, cover)
     if quality < 3:
@@ -648,6 +697,8 @@ async def extract_public_post(url: str) -> dict[str, Any]:
             "id": author_id,
             "username": author_username,
             "url": author_url,
+            "followers": author_followers,
+            "posts": author_posts,
         },
         "media": {
             "cover": cover or None,

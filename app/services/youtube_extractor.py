@@ -452,6 +452,111 @@ def _extract_comment_count_from_html(html: str) -> int | None:
     return None
 
 
+def _extract_channel_counts_from_initial_data(initial_data: dict[str, Any] | None) -> tuple[int | None, int | None]:
+    if not initial_data:
+        return None, None
+
+    subscribers: int | None = None
+    videos: int | None = None
+    stack: list[tuple[str, Any]] = [("", initial_data)]
+    text_keys = {"simpletext", "text", "label", "title", "accessibilitylabel"}
+
+    while stack and (subscribers is None or videos is None):
+        path, node = stack.pop()
+        if isinstance(node, dict):
+            for key, value in node.items():
+                low = str(key).lower()
+                current_path = f"{path}.{low}" if path else low
+
+                if subscribers is None and low in {"subscribercounttext", "subscribercount"}:
+                    parsed = _to_count_int(value)
+                    if parsed is not None:
+                        subscribers = parsed
+
+                if videos is None and low in {"videocounttext", "videoscounttext", "videocount"}:
+                    parsed = _to_count_int(value)
+                    if parsed is not None:
+                        videos = parsed
+
+                if subscribers is None and low in text_keys and "subscriber" in current_path:
+                    parsed = _to_count_int(value)
+                    if parsed is not None:
+                        subscribers = parsed
+
+                stack.append((current_path, value))
+        elif isinstance(node, list):
+            for idx, item in enumerate(node):
+                stack.append((f"{path}[{idx}]", item))
+
+    return subscribers, videos
+
+
+def _extract_count_from_patterns(html: str, patterns: list[str]) -> int | None:
+    for pattern in patterns:
+        for match in re.finditer(pattern, html, flags=re.DOTALL | re.IGNORECASE):
+            parsed = _to_count_int(match.group(1))
+            if parsed is not None:
+                return parsed
+    return None
+
+
+def _extract_channel_counts_from_html(html: str) -> tuple[int | None, int | None]:
+    subscribers: int | None = None
+    videos: int | None = None
+
+    pair = re.search(
+        r'"metadataParts"\s*:\s*\[\s*\{"text"\s*:\s*\{"content"\s*:\s*"([^"]*subscribers[^"]*)".{0,500}?'
+        r'"text"\s*:\s*\{"content"\s*:\s*"([^"]*video(?:s)?[^"]*)"',
+        html,
+        flags=re.DOTALL | re.IGNORECASE,
+    )
+    if pair:
+        subscribers = _to_count_int(pair.group(1))
+        videos = _to_count_int(pair.group(2))
+
+    if subscribers is None:
+        subscribers = _extract_count_from_patterns(
+            html,
+            [
+                r'"subscriberCountText"\s*:\s*\{.{0,600}?"simpleText"\s*:\s*"([^"]+)"',
+                r'"subscriberCountText"\s*:\s*\{.{0,900}?"label"\s*:\s*"([^"]+)"',
+                r'"metadataParts"\s*:\s*\[.{0,700}?"content"\s*:\s*"([^"]*subscribers[^"]*)"',
+                r'"accessibilityLabel"\s*:\s*"([^"]*subscribers[^"]*)"',
+            ],
+        )
+
+    if videos is None:
+        videos = _extract_count_from_patterns(
+            html,
+            [
+                r'"videoCountText"\s*:\s*\{.{0,600}?"simpleText"\s*:\s*"([^"]+)"',
+                r'"videosCountText"\s*:\s*\{.{0,600}?"simpleText"\s*:\s*"([^"]+)"',
+                r'"metadataParts"\s*:\s*\[.{0,700}?"content"\s*:\s*"([^"]*video(?:s)?[^"]*)"',
+                r'"accessibilityLabel"\s*:\s*"([^"]*video(?:s)?[^"]*)"',
+            ],
+        )
+
+    return subscribers, videos
+
+
+async def _fetch_channel_counts(channel_url: str) -> tuple[int | None, int | None]:
+    if not channel_url:
+        return None, None
+
+    target_url = _append_query(channel_url, {"hl": "en", "persist_hl": "1"})
+    _, html = await _fetch_html(target_url)
+    initial_data = _extract_initial_data(html)
+
+    subscribers, videos = _extract_channel_counts_from_initial_data(initial_data)
+    if subscribers is None or videos is None:
+        html_subscribers, html_videos = _extract_channel_counts_from_html(html)
+        if subscribers is None:
+            subscribers = html_subscribers
+        if videos is None:
+            videos = html_videos
+    return subscribers, videos
+
+
 def _normalize_published_iso(raw: str | None) -> str | None:
     if not raw:
         return None
@@ -601,6 +706,25 @@ async def extract_public_video(url: str) -> dict[str, Any]:
         channel_name = channel_hint
     if not channel_url and channel_hint_url:
         channel_url = channel_hint_url
+    if not channel_url and channel_id:
+        channel_url = f"https://www.youtube.com/channel/{channel_id}"
+
+    subscribers, videos = _extract_channel_counts_from_initial_data(initial_data)
+    if subscribers is None or videos is None:
+        html_subscribers, html_videos = _extract_channel_counts_from_html(html)
+        if subscribers is None:
+            subscribers = html_subscribers
+        if videos is None:
+            videos = html_videos
+    if (subscribers is None or videos is None) and channel_url:
+        try:
+            channel_subscribers, channel_videos = await _fetch_channel_counts(channel_url)
+            if subscribers is None:
+                subscribers = channel_subscribers
+            if videos is None:
+                videos = channel_videos
+        except Exception:
+            pass
 
     # Stats
     likes_schema, views_schema = _extract_interaction_counts(soup)
@@ -647,6 +771,8 @@ async def extract_public_video(url: str) -> dict[str, Any]:
             "id": channel_id,
             "name": channel_name or None,
             "channel_url": channel_url,
+            "subscribers": subscribers,
+            "videos": videos,
         },
         "video": {
             "duration_seconds": duration_seconds,

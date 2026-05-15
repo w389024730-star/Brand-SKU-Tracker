@@ -13,7 +13,7 @@ from urllib.parse import urlparse
 
 import httpx
 from fastapi import FastAPI, Query, Request
-from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field, field_validator
 
 from app.services.history_store import HistoryStore
@@ -34,6 +34,7 @@ from app.services.youtube_history_store import YouTubeHistoryStore
 from app.services.facebook_extractor import (
     FacebookErrorCode,
     FacebookExtractError,
+    cookie_configured as facebook_cookie_configured,
     extract_public_post as extract_facebook_public_post,
     extract_post_id_hint as extract_facebook_post_id_hint,
 )
@@ -50,6 +51,7 @@ from app.services.instagram_history_store import InstagramHistoryStore
 APP_TITLE = "TikTok TH Learning Extractor"
 BASE_DIR = Path(__file__).resolve().parent
 TEMPLATE_FILE = BASE_DIR / "templates" / "index.html"
+ICON_FILE = BASE_DIR / "static" / "growth.png"
 DATA_DIR = Path(os.getenv("DATA_DIR", str(BASE_DIR.parent / "data")))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -81,10 +83,21 @@ rate_limiter = SlidingWindowRateLimiter(
 )
 
 
+def _normalize_input_url(value: str) -> str:
+    text = (value or "").strip()
+    # Allow JSON/CSV-style pasted values like "https://.../",
+    text = text.strip("\"'` \t\r\n,;")
+    if (text.startswith("[") and text.endswith("]")) or (text.startswith("(") and text.endswith(")")):
+        text = text[1:-1].strip()
+        text = text.strip("\"'` \t\r\n,;")
+    return text
+
+
 class ExtractRequest(BaseModel):
     url: str = Field(min_length=5)
     region: str = "TH"
     force_refresh: bool = False
+    aggressive: bool = False
 
     @field_validator("url")
     @classmethod
@@ -96,6 +109,7 @@ class BatchExtractRequest(BaseModel):
     urls: list[str] = Field(default_factory=list)
     region: str = "TH"
     force_refresh: bool = False
+    aggressive: bool = False
 
     @field_validator("urls")
     @classmethod
@@ -161,23 +175,25 @@ class YouTubeBatchExtractRequest(BaseModel):
 class FacebookExtractRequest(BaseModel):
     url: str = Field(min_length=5)
     force_refresh: bool = False
+    allow_cookie: bool = True
 
     @field_validator("url")
     @classmethod
     def normalize_url(cls, value: str) -> str:
-        return value.strip()
+        return _normalize_input_url(value)
 
 
 class FacebookBatchExtractRequest(BaseModel):
     urls: list[str] = Field(default_factory=list)
     force_refresh: bool = False
+    allow_cookie: bool = True
 
     @field_validator("urls")
     @classmethod
     def normalize_urls(cls, value: list[str]) -> list[str]:
         cleaned: list[str] = []
         for raw in value:
-            text = raw.strip()
+            text = _normalize_input_url(raw)
             if text:
                 cleaned.append(text)
         seen: set[str] = set()
@@ -307,6 +323,73 @@ def _make_cache_key(url: str, region: str) -> str:
     return f"{region.upper()}::url::{url.strip().lower()}"
 
 
+def _tiktok_payload_is_complete(data: dict[str, Any] | None) -> bool:
+    if not isinstance(data, dict):
+        return False
+    author = data.get("author") if isinstance(data.get("author"), dict) else {}
+    stats = data.get("stats") if isinstance(data.get("stats"), dict) else {}
+    video = data.get("video") if isinstance(data.get("video"), dict) else {}
+    return all(
+        [
+            bool(data.get("video_id")),
+            bool(data.get("description")),
+            bool(author.get("unique_id") or author.get("nickname")),
+            author.get("followers") is not None,
+            author.get("videos") is not None,
+            bool(data.get("create_time_iso_utc")),
+            stats.get("views") is not None,
+            stats.get("likes") is not None,
+            stats.get("comments") is not None,
+            stats.get("shares") is not None,
+            stats.get("favorites") is not None,
+            bool(video.get("cover") or video.get("dynamic_cover")),
+        ]
+    )
+
+
+def _decorate_tiktok_fallback_payload(data: dict[str, Any], reason: str, source: str) -> dict[str, Any]:
+    cloned = json.loads(json.dumps(data, ensure_ascii=False))
+    fetch_method = str(cloned.get("fetch_method") or "").strip()
+    cloned["fetch_method"] = f"{fetch_method}+history-fallback" if fetch_method else "history-fallback"
+    cloned["fallback_reason"] = reason
+    cloned["fallback_source"] = source
+    return cloned
+
+
+def _get_tiktok_history_fallback(
+    url: str,
+    region: str,
+    cache_key: str,
+    *,
+    allow_runtime_cache: bool = True,
+) -> tuple[dict[str, Any] | None, str | None]:
+    if allow_runtime_cache:
+        cached = cache.get(cache_key)
+        if _tiktok_payload_is_complete(cached):
+            fallback = _decorate_tiktok_fallback_payload(cached, "risk_blocked", "runtime-cache")
+            fallback["region_hint"] = str(fallback.get("region_hint") or region.upper())
+            return fallback, "runtime-cache"
+
+    video_id = extract_video_id_hint(url)
+    if not video_id:
+        return None, None
+
+    stored = history_store.get_post_payload(video_id)
+    if not _tiktok_payload_is_complete(stored):
+        return None, None
+
+    fallback = _decorate_tiktok_fallback_payload(stored, "risk_blocked", "history-store")
+    fallback["region_hint"] = str(fallback.get("region_hint") or region.upper())
+    return fallback, "history-store"
+
+
+def _is_tiktok_fallbackable_error(exc: TikTokExtractError) -> bool:
+    return exc.code in {
+        TikTokErrorCode.RISK_BLOCKED,
+        TikTokErrorCode.INCOMPLETE_PUBLIC_DATA,
+    }
+
+
 def _make_youtube_cache_key(url: str) -> str:
     video_id = extract_youtube_video_id_hint(url)
     if video_id:
@@ -345,6 +428,29 @@ def _to_error(exc: Exception) -> TikTokExtractError:
         status_code=500,
         details={"exception_type": exc.__class__.__name__},
     )
+
+
+def _format_tiktok_error_message_for_history(exc: TikTokExtractError) -> str:
+    message = str(exc.message or "").strip() or exc.code
+    details = exc.details if isinstance(exc.details, dict) else {}
+    if exc.code != TikTokErrorCode.INCOMPLETE_PUBLIC_DATA:
+        return message
+
+    missing_fields = details.get("missing_fields")
+    fetch_method = str(details.get("fetch_method") or "").strip()
+    quality_score = details.get("quality_score")
+
+    extra_parts: list[str] = []
+    if fetch_method:
+        extra_parts.append(f"方式={fetch_method}")
+    if isinstance(missing_fields, list) and missing_fields:
+        extra_parts.append("缺少：" + ", ".join(str(item) for item in missing_fields if str(item).strip()))
+    if quality_score is not None:
+        extra_parts.append(f"quality={quality_score}")
+
+    if not extra_parts:
+        return message
+    return f"{message} ({'; '.join(extra_parts)})"
 
 
 def _to_youtube_error(exc: Exception) -> YouTubeExtractError:
@@ -417,6 +523,7 @@ async def _extract_with_cache(
     region: str,
     request_id: str,
     force_refresh: bool,
+    aggressive: bool = False,
     track_id: int | None = None,
     run_source: str = "manual",
 ) -> tuple[dict[str, Any], bool]:
@@ -443,7 +550,41 @@ async def _extract_with_cache(
             )
             return cached, True
 
-    data = await extract_public_post(url, region=region)
+    try:
+        data = await extract_public_post(url, region=region, aggressive=aggressive)
+    except TikTokExtractError as exc:
+        if _is_tiktok_fallbackable_error(exc):
+            fallback, fallback_source = _get_tiktok_history_fallback(
+                url,
+                region,
+                cache_key,
+                allow_runtime_cache=not force_refresh,
+            )
+            if fallback:
+                cache.set(cache_key, fallback)
+                fallback_cache_hit = fallback_source == "runtime-cache"
+                history_store.save_success(
+                    request_id,
+                    url,
+                    fallback,
+                    cache_hit=fallback_cache_hit,
+                    track_id=track_id,
+                    run_source=run_source,
+                )
+                _log_event(
+                    "extract.history_fallback_hit",
+                    request_id=request_id,
+                    url=url,
+                    region=region,
+                    video_id=fallback.get("video_id"),
+                    fallback_source=fallback_source,
+                    force_refresh=force_refresh,
+                    track_id=track_id,
+                    run_source=run_source,
+                )
+                return fallback, fallback_cache_hit
+        raise
+
     cache.set(cache_key, data)
     history_store.save_success(
         request_id,
@@ -484,6 +625,7 @@ async def _extract_facebook_with_cache(
     url: str,
     request_id: str,
     force_refresh: bool,
+    allow_cookie_retry: bool = True,
 ) -> tuple[dict[str, Any], bool]:
     cache_key = _make_facebook_cache_key(url)
     if not force_refresh:
@@ -498,7 +640,7 @@ async def _extract_facebook_with_cache(
             )
             return cached, True
 
-    data = await extract_facebook_public_post(url)
+    data = await extract_facebook_public_post(url, allow_cookie_retry=allow_cookie_retry)
     facebook_cache.set(cache_key, data)
     facebook_history_store.save_success(request_id, url, data, cache_hit=False)
     return data, False
@@ -565,7 +707,8 @@ async def _run_track_job_once(job: dict[str, Any], triggered_by: str) -> dict[st
             str(job["url"]),
             str(job["region_hint"]),
             exc.code,
-            exc.message,
+            _format_tiktok_error_message_for_history(exc),
+            error_details=exc.details,
             track_id=job_id,
             run_source=run_source,
         )
@@ -707,6 +850,20 @@ async def request_context_middleware(request: Request, call_next):
 @app.get("/", response_class=HTMLResponse)
 def home() -> str:
     return _load_home_html()
+
+
+@app.get("/growth.png", include_in_schema=False)
+def growth_icon() -> Response:
+    if ICON_FILE.exists():
+        return FileResponse(ICON_FILE, media_type="image/png")
+    return Response(status_code=404)
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+def favicon_icon() -> Response:
+    if ICON_FILE.exists():
+        return FileResponse(ICON_FILE, media_type="image/png")
+    return Response(status_code=404)
 
 
 @app.get("/health")
@@ -953,6 +1110,7 @@ async def extract_facebook_post(payload: FacebookExtractRequest, request: Reques
             payload.url,
             request_id=request_id,
             force_refresh=payload.force_refresh,
+            allow_cookie_retry=payload.allow_cookie,
         )
         duration_ms = int((time.perf_counter() - started) * 1000)
         _log_event(
@@ -1017,7 +1175,7 @@ async def extract_facebook_batch(payload: FacebookBatchExtractRequest, request: 
         fb_exc = FacebookExtractError(exc.code, exc.message, status_code=exc.status_code, details=exc.details)
         return JSONResponse(_facebook_error_payload(request_id, fb_exc), status_code=fb_exc.status_code)
 
-    semaphore = asyncio.Semaphore(3)
+    semaphore = asyncio.Semaphore(1 if payload.allow_cookie else 2)
 
     async def worker(url: str) -> dict[str, Any]:
         async with semaphore:
@@ -1026,6 +1184,7 @@ async def extract_facebook_batch(payload: FacebookBatchExtractRequest, request: 
                     url=url,
                     request_id=request_id,
                     force_refresh=payload.force_refresh,
+                    allow_cookie_retry=payload.allow_cookie,
                 )
                 return {
                     "url": url,
@@ -1075,6 +1234,22 @@ async def extract_facebook_batch(payload: FacebookBatchExtractRequest, request: 
             "meta": {
                 "request_id": request_id,
                 "duration_ms": duration_ms,
+            },
+        }
+    )
+
+
+@app.get("/api/facebook/cookie-status")
+def get_facebook_cookie_status(request: Request) -> JSONResponse:
+    request_id = request.state.request_id
+    return JSONResponse(
+        {
+            "success": True,
+            "data": {
+                "configured": facebook_cookie_configured(),
+            },
+            "meta": {
+                "request_id": request_id,
             },
         }
     )
@@ -1292,6 +1467,7 @@ async def extract_tiktok_post(payload: ExtractRequest, request: Request) -> JSON
             payload.region,
             request_id=request_id,
             force_refresh=payload.force_refresh,
+            aggressive=payload.aggressive,
         )
         duration_ms = int((time.perf_counter() - started) * 1000)
         _log_event(
@@ -1317,7 +1493,14 @@ async def extract_tiktok_post(payload: ExtractRequest, request: Request) -> JSON
         )
     except Exception as raw_exc:
         exc = _to_error(raw_exc)
-        history_store.save_error(request_id, payload.url, payload.region, exc.code, exc.message)
+        history_store.save_error(
+            request_id,
+            payload.url,
+            payload.region,
+            exc.code,
+            _format_tiktok_error_message_for_history(exc),
+            error_details=exc.details,
+        )
         _log_event(
             "extract.error",
             request_id=request_id,
@@ -1367,6 +1550,7 @@ async def extract_tiktok_batch(payload: BatchExtractRequest, request: Request) -
                     region=payload.region,
                     request_id=request_id,
                     force_refresh=payload.force_refresh,
+                    aggressive=payload.aggressive,
                 )
                 return {
                     "url": url,
@@ -1376,7 +1560,14 @@ async def extract_tiktok_batch(payload: BatchExtractRequest, request: Request) -
                 }
             except Exception as raw_exc:
                 exc = _to_error(raw_exc)
-                history_store.save_error(request_id, url, payload.region, exc.code, exc.message)
+                history_store.save_error(
+                    request_id,
+                    url,
+                    payload.region,
+                    exc.code,
+                    _format_tiktok_error_message_for_history(exc),
+                    error_details=exc.details,
+                )
                 return {
                     "url": url,
                     "success": False,

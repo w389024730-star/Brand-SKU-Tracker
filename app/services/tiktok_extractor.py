@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 import httpx
 from bs4 import BeautifulSoup
@@ -29,6 +29,8 @@ class TikTokErrorCode:
     NOT_FOUND = "NOT_FOUND"
     REGION_BLOCKED = "REGION_BLOCKED"
     RISK_BLOCKED = "RISK_BLOCKED"
+    PLAYWRIGHT_NAVIGATION_RACE = "PLAYWRIGHT_NAVIGATION_RACE"
+    INCOMPLETE_PUBLIC_DATA = "INCOMPLETE_PUBLIC_DATA"
     PARSE_FAILED = "PARSE_FAILED"
     RATE_LIMITED = "RATE_LIMITED"
     INTERNAL = "INTERNAL"
@@ -91,6 +93,15 @@ def _validate_url(url: str) -> str:
             status_code=400,
         )
 
+    if TIKTOK_HOST_PATTERN.search(host):
+        path = unquote(parsed.path or "")
+        video_id = extract_video_id_hint(cleaned)
+        author = extract_author_handle_hint(cleaned)
+        if video_id and author:
+            return f"https://www.tiktok.com/@{author}/video/{video_id}"
+        if video_id and re.search(r"/@/video/\d+", path):
+            return f"https://www.tiktok.com/video/{video_id}"
+
     return cleaned
 
 
@@ -137,7 +148,81 @@ async def _fetch_html_httpx(url: str, region: str) -> tuple[str, str]:
     return str(response.url), response.text
 
 
-async def _fetch_html_playwright(url: str, region: str) -> tuple[str, str]:
+async def _wait_for_tiktok_page_ready(page: Any, aggressive: bool) -> None:
+    max_rounds = 10 if aggressive else 6
+    stable_required = 3 if aggressive else 2
+    last_url = ""
+    stable_hits = 0
+    for _ in range(max_rounds):
+        try:
+            has_target_script = await page.evaluate(
+                "(ids) => ids.some(id => Boolean(document.getElementById(id)))",
+                list(SCRIPT_IDS),
+            )
+        except Exception:
+            has_target_script = False
+        try:
+            snapshot = await page.evaluate(
+                "() => ({readyState: document.readyState, bodyLength: document.body ? document.body.innerText.length : 0})"
+            )
+        except Exception:
+            snapshot = {"readyState": "", "bodyLength": 0}
+        current_url = str(getattr(page, "url", "") or "")
+        if current_url == last_url:
+            stable_hits += 1
+        else:
+            stable_hits = 0
+            last_url = current_url
+        if has_target_script:
+            return
+        if (
+            stable_hits >= stable_required
+            and snapshot.get("bodyLength", 0) >= 120
+            and snapshot.get("readyState") in {"interactive", "complete"}
+        ):
+            return
+        await page.wait_for_timeout(1200 if aggressive else 650)
+    try:
+        await page.wait_for_load_state("domcontentloaded", timeout=6000 if aggressive else 3000)
+    except Exception:
+        return
+
+
+async def _read_playwright_content(page: Any, aggressive: bool) -> str:
+    attempts = 3 if aggressive else 2
+    last_error = ""
+    for _ in range(attempts):
+        try:
+            return await page.content()
+        except Exception as exc:
+            message = str(exc) or exc.__class__.__name__
+            last_error = message
+            lowered = message.lower()
+            if "navigating" not in lowered and "changing the content" not in lowered:
+                raise TikTokExtractError(
+                    TikTokErrorCode.PARSE_FAILED,
+                    "Playwright fallback failed at runtime.",
+                    status_code=502,
+                    details={"error": message},
+                ) from exc
+            try:
+                await page.wait_for_load_state("domcontentloaded", timeout=5000 if aggressive else 2500)
+            except Exception:
+                pass
+            try:
+                await page.wait_for_load_state("networkidle", timeout=4000 if aggressive else 1500)
+            except Exception:
+                pass
+            await page.wait_for_timeout(1200 if aggressive else 700)
+    raise TikTokExtractError(
+        TikTokErrorCode.PLAYWRIGHT_NAVIGATION_RACE,
+        "Playwright page content was unavailable during navigation.",
+        status_code=502,
+        details={"error": last_error},
+    )
+
+
+async def _fetch_html_playwright(url: str, region: str, aggressive: bool = False) -> tuple[str, str]:
     try:
         from playwright.async_api import Error as PlaywrightError
         from playwright.async_api import async_playwright
@@ -166,18 +251,25 @@ async def _fetch_html_playwright(url: str, region: str) -> tuple[str, str]:
             )
             page = await context.new_page()
             await page.goto(url, wait_until="domcontentloaded", timeout=30000)
-            await page.wait_for_timeout(1200)
-            html = await page.content()
+            await _wait_for_tiktok_page_ready(page, aggressive=aggressive)
+            html = await _read_playwright_content(page, aggressive=aggressive)
             final_url = page.url
             await context.close()
             await browser.close()
             return final_url, html
-    except PlaywrightError as exc:  # pragma: no cover
+    except (PlaywrightError, NotImplementedError, OSError, RuntimeError) as exc:  # pragma: no cover
         raise TikTokExtractError(
             TikTokErrorCode.PARSE_FAILED,
             "Playwright fallback failed at runtime.",
             status_code=502,
             details={"error": str(exc)},
+        ) from exc
+    except Exception as exc:  # pragma: no cover
+        raise TikTokExtractError(
+            TikTokErrorCode.PARSE_FAILED,
+            "Playwright fallback failed at runtime.",
+            status_code=502,
+            details={"error": str(exc) or exc.__class__.__name__},
         ) from exc
 
 
@@ -199,7 +291,175 @@ def _load_script_json(html: str) -> dict[str, Any]:
         except json.JSONDecodeError:
             continue
 
+    # Fallback: many TikTok pages inline JSON via assignment scripts without stable script ids.
+    marker_map: dict[str, tuple[str, ...]] = {
+        "__UNIVERSAL_DATA_FOR_REHYDRATION__": (
+            "__UNIVERSAL_DATA_FOR_REHYDRATION__",
+            "window.__UNIVERSAL_DATA_FOR_REHYDRATION__",
+            "window['__UNIVERSAL_DATA_FOR_REHYDRATION__']",
+            'window["__UNIVERSAL_DATA_FOR_REHYDRATION__"]',
+        ),
+        "SIGI_STATE": (
+            "SIGI_STATE",
+            "window.SIGI_STATE",
+            "window['SIGI_STATE']",
+            'window["SIGI_STATE"]',
+        ),
+        "__NEXT_DATA__": (
+            "__NEXT_DATA__",
+            "window.__NEXT_DATA__",
+            "window['__NEXT_DATA__']",
+            'window["__NEXT_DATA__"]',
+        ),
+    }
+
+    def _extract_balanced_json_from_text(text: str, marker: str) -> dict[str, Any] | None:
+        pos = text.find(marker)
+        if pos < 0:
+            return None
+        brace_start = text.find("{", pos)
+        if brace_start < 0:
+            return None
+        depth = 0
+        in_str = False
+        esc = False
+        end = -1
+        for i in range(brace_start, len(text)):
+            ch = text[i]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+                continue
+            if ch == '"':
+                in_str = True
+                continue
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    end = i
+                    break
+        if end <= brace_start:
+            return None
+        raw = text[brace_start : end + 1]
+        try:
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, dict) else None
+        except Exception:
+            return None
+
+    script_texts = [(node.string or node.get_text() or "") for node in soup.find_all("script")]
+    script_texts.append(html)
+    for source_text in script_texts:
+        if not source_text:
+            continue
+        for source_name, markers in marker_map.items():
+            if source_name in blobs:
+                continue
+            for marker in markers:
+                parsed = _extract_balanced_json_from_text(source_text, marker)
+                if parsed is not None:
+                    blobs[source_name] = parsed
+                    break
+
     return blobs
+
+
+def _extract_meta_content(soup: BeautifulSoup, key: str, value: str) -> str | None:
+    node = soup.find("meta", attrs={key: value})
+    if not node:
+        return None
+    content = str(node.get("content") or "").strip()
+    return content or None
+
+
+def _build_meta_fallback_result(
+    *,
+    validated_url: str,
+    resolved_url: str,
+    html: str,
+    normalized_region: str,
+    attempts: list[dict[str, Any]],
+    fetch_method: str,
+) -> dict[str, Any] | None:
+    video_id = extract_video_id_hint(resolved_url) or extract_video_id_hint(validated_url) or _extract_video_id_from_html(html)
+    if not video_id:
+        return None
+
+    soup = BeautifulSoup(html, "html.parser")
+    title = (
+        _extract_meta_content(soup, "property", "og:title")
+        or _extract_meta_content(soup, "name", "twitter:title")
+        or (soup.title.get_text(strip=True) if soup.title else None)
+    )
+    description = (
+        _extract_meta_content(soup, "property", "og:description")
+        or _extract_meta_content(soup, "name", "twitter:description")
+        or _extract_meta_content(soup, "name", "description")
+        or title
+    )
+    cover = _extract_meta_content(soup, "property", "og:image") or _extract_meta_content(soup, "name", "twitter:image")
+
+    author_unique_id = extract_author_handle_hint(resolved_url) or extract_author_handle_hint(validated_url)
+    author_name = author_unique_id or None
+
+    quality_score = 0
+    if description:
+        quality_score += 1
+    if cover:
+        quality_score += 1
+    if author_unique_id:
+        quality_score += 1
+    if video_id:
+        quality_score += 1
+    if quality_score < 2:
+        return None
+
+    return {
+        "region_hint": normalized_region,
+        "input_url": validated_url,
+        "resolved_url": resolved_url,
+        "video_id": video_id,
+        "description": description,
+        "create_time_unix": None,
+        "create_time_iso_utc": None,
+        "stats": {
+            "likes": None,
+            "comments": None,
+            "views": None,
+            "shares": None,
+            "favorites": None,
+        },
+        "author": {
+            "id": None,
+            "unique_id": author_unique_id,
+            "nickname": author_name,
+            "avatar_url": None,
+            "followers": None,
+            "likes_received": None,
+            "videos": None,
+        },
+        "video": {
+            "duration_seconds": None,
+            "width": None,
+            "height": None,
+            "ratio": None,
+            "cover": cover,
+            "dynamic_cover": None,
+            "play_url": None,
+            "download_url": None,
+        },
+        "source_script": "meta-fallback",
+        "fetch_method": f"{fetch_method}+meta-fallback",
+        "quality_score": quality_score,
+        "attempts": attempts,
+        "extracted_at_utc": datetime.now(tz=timezone.utc).isoformat(),
+    }
 
 
 def _extract_video_id_from_html(html: str) -> str | None:
@@ -252,6 +512,17 @@ def _collect_item_candidates(node: Any, out: list[dict[str, Any]]) -> None:
         item_struct = node.get("itemStruct")
         if isinstance(item_struct, dict):
             out.append(item_struct)
+
+        item_info = node.get("itemInfo")
+        if isinstance(item_info, dict):
+            nested_item_struct = item_info.get("itemStruct")
+            if isinstance(nested_item_struct, dict):
+                out.append(nested_item_struct)
+
+        for key in ("aweme_detail", "awemeDetail", "item_detail", "itemDetail"):
+            nested_item = node.get(key)
+            if isinstance(nested_item, dict):
+                out.append(nested_item)
 
         item_module = node.get("ItemModule")
         if isinstance(item_module, dict):
@@ -324,6 +595,87 @@ def _select_best_item(blobs: dict[str, Any], expected_video_id: str | None) -> t
         )
 
     return best_item, best_source
+
+
+def _extract_video_detail_scope(blobs: dict[str, Any]) -> dict[str, Any] | None:
+    universal = blobs.get("__UNIVERSAL_DATA_FOR_REHYDRATION__")
+    if not isinstance(universal, dict):
+        return None
+    default_scope = universal.get("__DEFAULT_SCOPE__")
+    if not isinstance(default_scope, dict):
+        return None
+    video_detail = default_scope.get("webapp.video-detail")
+    return video_detail if isinstance(video_detail, dict) else None
+
+
+def _build_detail_only_item(video_detail: dict[str, Any]) -> dict[str, Any] | None:
+    item_info = video_detail.get("itemInfo")
+    if not isinstance(item_info, dict):
+        return None
+    item_struct = item_info.get("itemStruct")
+    if not isinstance(item_struct, dict):
+        return None
+    merged = dict(item_struct)
+    share_meta = video_detail.get("shareMeta")
+    if isinstance(share_meta, dict):
+        if not merged.get("desc"):
+            merged["desc"] = share_meta.get("desc") or share_meta.get("title") or merged.get("desc")
+    return merged
+
+
+def _classify_unusable_blob_state(
+    blobs: dict[str, Any],
+    html: str,
+    attempts: list[dict[str, Any]],
+) -> TikTokExtractError | None:
+    video_detail = _extract_video_detail_scope(blobs)
+    status_code = None
+    status_msg = ""
+    if video_detail:
+        status_code = _to_int(video_detail.get("statusCode"))
+        status_msg = str(video_detail.get("statusMsg") or "").strip()
+
+    if _challenge_detected(html):
+        return TikTokExtractError(
+            TikTokErrorCode.RISK_BLOCKED,
+            "TikTok challenge/captcha page detected.",
+            status_code=429,
+            details={"attempts": attempts, "status_code": status_code, "status_msg": status_msg},
+        )
+
+    if status_msg.lower() == "status_deleted" or status_code == 10204:
+        return TikTokExtractError(
+            TikTokErrorCode.NOT_FOUND,
+            "TikTok post is unavailable or was deleted.",
+            status_code=404,
+            details={"attempts": attempts, "status_code": status_code, "status_msg": status_msg},
+        )
+
+    detail_only_item = _build_detail_only_item(video_detail or {})
+    if detail_only_item:
+        author = _extract_author(detail_only_item)
+        video = _extract_video(detail_only_item)
+        stats = _extract_stats(detail_only_item)
+        return TikTokExtractError(
+            TikTokErrorCode.INCOMPLETE_PUBLIC_DATA,
+            "TikTok public page returned incomplete data.",
+            status_code=502,
+            details={
+                "attempts": attempts,
+                "status_code": status_code,
+                "status_msg": status_msg,
+                "missing_fields": _missing_public_fields(
+                    video_id=_candidate_video_id(detail_only_item),
+                    description=detail_only_item.get("desc") or detail_only_item.get("description"),
+                    create_time_iso_utc=_to_iso(detail_only_item.get("createTime")),
+                    author=author,
+                    stats=stats,
+                    video=video,
+                ),
+            },
+        )
+
+    return None
 
 
 def _to_int(value: Any) -> int | None:
@@ -403,53 +755,311 @@ def _extract_stats(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _missing_public_fields(
+    *,
+    video_id: str | None,
+    description: str | None,
+    create_time_iso_utc: str | None,
+    author: dict[str, Any],
+    stats: dict[str, Any],
+    video: dict[str, Any],
+) -> list[str]:
+    missing: list[str] = []
+    if not video_id:
+        missing.append("video_id")
+    if not description:
+        missing.append("description")
+    if not (author.get("unique_id") or author.get("nickname")):
+        missing.append("author")
+    if author.get("followers") is None:
+        missing.append("author.followers")
+    if author.get("videos") is None:
+        missing.append("author.videos")
+    if not create_time_iso_utc:
+        missing.append("create_time_iso_utc")
+    if stats.get("views") is None:
+        missing.append("stats.views")
+    if stats.get("likes") is None:
+        missing.append("stats.likes")
+    if stats.get("comments") is None:
+        missing.append("stats.comments")
+    if stats.get("shares") is None:
+        missing.append("stats.shares")
+    if stats.get("favorites") is None:
+        missing.append("stats.favorites")
+    if not (video.get("cover") or video.get("dynamic_cover")):
+        missing.append("video.cover")
+    return missing
+
+
 def _quality_check(
     expected_video_id: str | None,
     best_video_id: str | None,
     description: str | None,
+    create_time_iso_utc: str | None,
+    author: dict[str, Any],
     stats: dict[str, Any],
     video: dict[str, Any],
-) -> tuple[int, bool]:
+) -> tuple[int, list[str]]:
     quality_score = 0
     if expected_video_id and best_video_id and expected_video_id == best_video_id:
         quality_score += 2
     if description:
         quality_score += 1
     quality_score += sum(1 for value in stats.values() if value is not None)
+    if author.get("followers") is not None:
+        quality_score += 1
+    if author.get("videos") is not None:
+        quality_score += 1
+    if create_time_iso_utc:
+        quality_score += 1
     if any((video.get("cover"), video.get("dynamic_cover"), video.get("duration_seconds"))):
         quality_score += 1
-    return quality_score, quality_score >= 2
+    missing_fields = _missing_public_fields(
+        video_id=best_video_id,
+        description=description,
+        create_time_iso_utc=create_time_iso_utc,
+        author=author,
+        stats=stats,
+        video=video,
+    )
+    return quality_score, missing_fields
 
 
 def _is_notfound_url(url: str) -> bool:
     return "notfound" in urlparse(url).path.lower()
 
 
-async def _fetch_with_fallback(url: str, region: str) -> tuple[str, str, str, dict[str, Any], list[dict[str, Any]]]:
-    attempts: list[dict[str, Any]] = []
-
-    resolved_url, html = await _fetch_html_httpx(url, region)
-    blobs = _load_script_json(html)
-    attempts.append({"method": "httpx", "resolved_url": resolved_url, "has_blobs": bool(blobs)})
-    if blobs:
-        return resolved_url, html, "httpx", blobs, attempts
-
+def _canonical_post_candidates(url: str) -> list[str]:
     try:
-        pw_url, pw_html = await _fetch_html_playwright(url, region)
-        pw_blobs = _load_script_json(pw_html)
-        attempts.append({"method": "playwright", "resolved_url": pw_url, "has_blobs": bool(pw_blobs)})
-        return pw_url, pw_html, "playwright", pw_blobs, attempts
-    except TikTokExtractError as exc:
-        attempts.append({"method": "playwright", "error": exc.message, "code": exc.code})
+        parsed = urlparse(url)
+    except Exception:
+        return []
+    host = (parsed.hostname or "").lower()
+    if not (TIKTOK_HOST_PATTERN.search(host) or host in {"vt.tiktok.com", "vm.tiktok.com"}):
+        return []
+    video_id = extract_video_id_hint(url)
+    if not video_id:
+        try:
+            query = parse_qs(parsed.query)
+        except Exception:
+            query = {}
+        for key in ("share_item_id", "item_id", "video_id", "aweme_id"):
+            value = (query.get(key) or [None])[0]
+            if value and str(value).isdigit():
+                video_id = str(value)
+                break
+    author = extract_author_handle_hint(url)
+    candidates: list[str] = []
+    if video_id and author:
+        candidates.append(f"https://www.tiktok.com/@{author}/video/{video_id}")
+    if video_id:
+        candidates.append(f"https://www.tiktok.com/video/{video_id}")
+    base_path = (parsed.path or "").rstrip("/")
+    if base_path and not re.search(r"/@/video/\d+$", base_path):
+        candidates.append(f"https://www.tiktok.com{base_path}")
+    return candidates
+
+
+def _build_fetch_candidates(url: str) -> list[str]:
+    candidates: list[str] = [url]
+    candidates.extend(_canonical_post_candidates(url))
+    try:
+        parsed = urlparse(url)
+    except Exception:
+        return candidates
+    host = (parsed.hostname or "").lower()
+    if host not in {"vt.tiktok.com", "vm.tiktok.com"}:
+        return candidates
+    parts = [p for p in (parsed.path or "").split("/") if p]
+    if not parts:
+        return candidates
+    code = parts[0].strip()
+    if not code:
+        return candidates
+    candidates.extend(
+        [
+            f"https://www.tiktok.com/t/{code}/",
+            f"https://m.tiktok.com/t/{code}/",
+        ]
+    )
+    dedup: list[str] = []
+    seen: set[str] = set()
+    for candidate in candidates:
+        key = candidate.strip().lower()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        dedup.append(candidate)
+    return dedup
+
+
+def _attempt_error_message(attempt: dict[str, Any]) -> str | None:
+    method = str(attempt.get("method") or "").strip()
+    error = str(attempt.get("error") or "").strip()
+    if not (method and error):
+        return None
+    return f"{method}: {error}"
+
+
+def _summarize_attempt_errors(attempts: list[dict[str, Any]]) -> str:
+    seen: set[str] = set()
+    errors: list[str] = []
+    for attempt in attempts:
+        text = _attempt_error_message(attempt)
+        if not text:
+            continue
+        if text in seen:
+            continue
+        seen.add(text)
+        errors.append(text)
+        if len(errors) >= 3:
+            break
+    return "; ".join(errors)
+
+
+async def _fetch_with_fallback(
+    url: str,
+    region: str,
+    aggressive: bool = False,
+    skip_httpx: bool = False,
+    attempts_seed: list[dict[str, Any]] | None = None,
+) -> tuple[str, str, str, dict[str, Any], list[dict[str, Any]]]:
+    attempts: list[dict[str, Any]] = list(attempts_seed or [])
+    candidates = _build_fetch_candidates(url)
+    resolved_url = url
+    html = ""
+    blobs: dict[str, Any] = {}
+    got_http_html = False
+
+    if not skip_httpx:
+        for candidate in candidates:
+            try:
+                current_url, current_html = await _fetch_html_httpx(candidate, region)
+                current_blobs = _load_script_json(current_html)
+                attempts.append(
+                    {
+                        "method": "httpx",
+                        "candidate_url": candidate,
+                        "resolved_url": current_url,
+                        "has_blobs": bool(current_blobs),
+                    }
+                )
+                resolved_url = current_url
+                html = current_html
+                blobs = current_blobs
+                got_http_html = True
+                if current_blobs:
+                    return resolved_url, html, "httpx", blobs, attempts
+            except TikTokExtractError as exc:
+                detail_error = str(exc.details.get("error") or "").strip()
+                error_text = exc.message
+                if detail_error and detail_error not in error_text:
+                    error_text = f"{error_text} ({detail_error})"
+                attempts.append(
+                    {
+                        "method": "httpx",
+                        "candidate_url": candidate,
+                        "error": error_text,
+                        "code": exc.code,
+                    }
+                )
+            except Exception as exc:
+                attempts.append(
+                    {
+                        "method": "httpx",
+                        "candidate_url": candidate,
+                        "error": str(exc) or exc.__class__.__name__,
+                        "code": TikTokErrorCode.INTERNAL,
+                    }
+                )
+
+    for candidate in candidates:
+        try:
+            pw_method = "aggressive-playwright" if aggressive else "playwright"
+            pw_url, pw_html = await _fetch_html_playwright(candidate, region, aggressive=aggressive)
+            pw_blobs = _load_script_json(pw_html)
+            attempts.append(
+                {
+                    "method": pw_method,
+                    "candidate_url": candidate,
+                    "resolved_url": pw_url,
+                    "has_blobs": bool(pw_blobs),
+                }
+            )
+            return pw_url, pw_html, pw_method, pw_blobs, attempts
+        except TikTokExtractError as exc:
+            detail_error = str(exc.details.get("error") or "").strip()
+            error_text = exc.message
+            if detail_error and detail_error not in error_text:
+                error_text = f"{error_text} ({detail_error})"
+            attempts.append(
+                {
+                    "method": "aggressive-playwright" if aggressive else "playwright",
+                    "candidate_url": candidate,
+                    "error": error_text,
+                    "code": exc.code,
+                }
+            )
+        except Exception as exc:
+            attempts.append(
+                {
+                    "method": "playwright",
+                    "candidate_url": candidate,
+                    "error": str(exc) or exc.__class__.__name__,
+                    "code": TikTokErrorCode.PARSE_FAILED,
+                }
+            )
+
+    if got_http_html:
         return resolved_url, html, "httpx", blobs, attempts
+    summary = _summarize_attempt_errors(attempts)
+    message = "TikTok request failed on all fetch candidates."
+    if summary:
+        message = f"{message} {summary}"
+    raise TikTokExtractError(
+        TikTokErrorCode.INTERNAL,
+        message,
+        status_code=502,
+        details={"attempts": attempts},
+    )
 
 
-async def extract_public_post(url: str, region: str = "TH") -> dict[str, Any]:
-    validated_url = _validate_url(url)
-    normalized_region = _normalize_region(region)
+def _build_incomplete_public_error(
+    *,
+    message: str,
+    quality_score: int | None = None,
+    missing_fields: list[str] | None = None,
+    attempts: list[dict[str, Any]] | None = None,
+    fetch_method: str | None = None,
+) -> TikTokExtractError:
+    details: dict[str, Any] = {}
+    if quality_score is not None:
+        details["quality_score"] = quality_score
+    if missing_fields is not None:
+        details["missing_fields"] = missing_fields
+    if attempts is not None:
+        details["attempts"] = attempts
+    if fetch_method:
+        details["fetch_method"] = fetch_method
+    return TikTokExtractError(
+        TikTokErrorCode.INCOMPLETE_PUBLIC_DATA,
+        message,
+        status_code=502,
+        details=details,
+    )
 
-    resolved_url, html, fetch_method, blobs, attempts = await _fetch_with_fallback(validated_url, normalized_region)
 
+def _finalize_public_post(
+    *,
+    validated_url: str,
+    normalized_region: str,
+    resolved_url: str,
+    html: str,
+    fetch_method: str,
+    blobs: dict[str, Any],
+    attempts: list[dict[str, Any]],
+) -> dict[str, Any]:
     if _is_notfound_url(resolved_url):
         raise TikTokExtractError(
             TikTokErrorCode.REGION_BLOCKED,
@@ -465,6 +1075,28 @@ async def extract_public_post(url: str, region: str = "TH") -> dict[str, Any]:
                 "TikTok challenge/captcha page detected.",
                 status_code=429,
                 details={"attempts": attempts},
+            )
+        meta_fallback = _build_meta_fallback_result(
+            validated_url=validated_url,
+            resolved_url=resolved_url,
+            html=html,
+            normalized_region=normalized_region,
+            attempts=attempts,
+            fetch_method=fetch_method,
+        )
+        if meta_fallback:
+            raise _build_incomplete_public_error(
+                message="TikTok public page returned incomplete data.",
+                missing_fields=_missing_public_fields(
+                    video_id=meta_fallback.get("video_id"),
+                    description=meta_fallback.get("description"),
+                    create_time_iso_utc=meta_fallback.get("create_time_iso_utc"),
+                    author=meta_fallback.get("author") if isinstance(meta_fallback.get("author"), dict) else {},
+                    stats=meta_fallback.get("stats") if isinstance(meta_fallback.get("stats"), dict) else {},
+                    video=meta_fallback.get("video") if isinstance(meta_fallback.get("video"), dict) else {},
+                ),
+                attempts=attempts,
+                fetch_method=str(meta_fallback.get("fetch_method") or fetch_method),
             )
         raise TikTokExtractError(
             TikTokErrorCode.PARSE_FAILED,
@@ -493,7 +1125,13 @@ async def extract_public_post(url: str, region: str = "TH") -> dict[str, Any]:
             details={"input_url": validated_url, "resolved_url": resolved_url},
         )
 
-    best_item, source = _select_best_item(blobs, expected_video_id)
+    try:
+        best_item, source = _select_best_item(blobs, expected_video_id)
+    except TikTokExtractError as exc:
+        classified = _classify_unusable_blob_state(blobs, html, attempts)
+        if classified:
+            raise classified from exc
+        raise
     best_video_id = _candidate_video_id(best_item) or expected_video_id
 
     if input_video_id and best_video_id and best_video_id != input_video_id:
@@ -505,7 +1143,14 @@ async def extract_public_post(url: str, region: str = "TH") -> dict[str, Any]:
         )
 
     created_unix = _to_int(best_item.get("createTime"))
-    description = best_item.get("desc") or best_item.get("description")
+    share_meta = _extract_video_detail_scope(blobs)
+    share_meta = share_meta.get("shareMeta") if isinstance(share_meta, dict) else {}
+    description = (
+        best_item.get("desc")
+        or best_item.get("description")
+        or (share_meta.get("desc") if isinstance(share_meta, dict) else None)
+        or (share_meta.get("title") if isinstance(share_meta, dict) else None)
+    )
     stats = _extract_stats(best_item)
     author = _extract_author(best_item)
     if not author.get("unique_id"):
@@ -515,14 +1160,24 @@ async def extract_public_post(url: str, region: str = "TH") -> dict[str, Any]:
             or None
         )
     video = _extract_video(best_item)
-    quality_score, passed = _quality_check(expected_video_id, best_video_id, description, stats, video)
+    created_iso = _to_iso(created_unix)
+    quality_score, missing_fields = _quality_check(
+        expected_video_id,
+        best_video_id,
+        description,
+        created_iso,
+        author,
+        stats,
+        video,
+    )
 
-    if not passed:
-        raise TikTokExtractError(
-            TikTokErrorCode.PARSE_FAILED,
-            "Parsed result quality is too low (insufficient public fields).",
-            status_code=502,
-            details={"quality_score": quality_score, "attempts": attempts},
+    if missing_fields:
+        raise _build_incomplete_public_error(
+            message="TikTok public page returned incomplete data.",
+            quality_score=quality_score,
+            missing_fields=missing_fields,
+            attempts=attempts,
+            fetch_method=fetch_method,
         )
 
     return {
@@ -532,7 +1187,7 @@ async def extract_public_post(url: str, region: str = "TH") -> dict[str, Any]:
         "video_id": best_video_id,
         "description": description,
         "create_time_unix": created_unix,
-        "create_time_iso_utc": _to_iso(created_unix),
+        "create_time_iso_utc": created_iso,
         "stats": stats,
         "author": author,
         "video": video,
@@ -541,3 +1196,49 @@ async def extract_public_post(url: str, region: str = "TH") -> dict[str, Any]:
         "quality_score": quality_score,
         "extracted_at_utc": datetime.now(tz=timezone.utc).isoformat(),
     }
+
+
+async def extract_public_post(url: str, region: str = "TH", aggressive: bool = False) -> dict[str, Any]:
+    validated_url = _validate_url(url)
+    normalized_region = _normalize_region(region)
+
+    resolved_url, html, fetch_method, blobs, attempts = await _fetch_with_fallback(
+        validated_url,
+        normalized_region,
+        aggressive=aggressive,
+    )
+    try:
+        return _finalize_public_post(
+            validated_url=validated_url,
+            normalized_region=normalized_region,
+            resolved_url=resolved_url,
+            html=html,
+            fetch_method=fetch_method,
+            blobs=blobs,
+            attempts=attempts,
+        )
+    except TikTokExtractError as exc:
+        should_upgrade_to_playwright = (
+            exc.code == TikTokErrorCode.INCOMPLETE_PUBLIC_DATA
+            and fetch_method == "httpx"
+            and bool(blobs)
+        )
+        if not should_upgrade_to_playwright:
+            raise
+
+        pw_resolved_url, pw_html, pw_method, pw_blobs, pw_attempts = await _fetch_with_fallback(
+            validated_url,
+            normalized_region,
+            aggressive=aggressive,
+            skip_httpx=True,
+            attempts_seed=attempts,
+        )
+        return _finalize_public_post(
+            validated_url=validated_url,
+            normalized_region=normalized_region,
+            resolved_url=pw_resolved_url,
+            html=pw_html,
+            fetch_method=pw_method,
+            blobs=pw_blobs,
+            attempts=pw_attempts,
+        )

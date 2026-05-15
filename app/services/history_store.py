@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -43,6 +44,7 @@ class HistoryStore:
                     author_nickname TEXT,
                     description TEXT,
                     create_time_iso_utc TEXT,
+                    payload_json TEXT,
                     first_seen_utc TEXT NOT NULL,
                     last_seen_utc TEXT NOT NULL
                 );
@@ -75,7 +77,8 @@ class HistoryStore:
                     fetch_method TEXT,
                     cache_hit INTEGER NOT NULL DEFAULT 0,
                     error_code TEXT,
-                    error_message TEXT
+                    error_message TEXT,
+                    error_details_json TEXT
                 );
 
                 CREATE TABLE IF NOT EXISTS track_jobs (
@@ -129,6 +132,10 @@ class HistoryStore:
                 conn.execute("ALTER TABLE snapshots ADD COLUMN video_height INTEGER")
             if not self._column_exists(conn, "snapshots", "video_ratio"):
                 conn.execute("ALTER TABLE snapshots ADD COLUMN video_ratio TEXT")
+            if not self._column_exists(conn, "posts", "payload_json"):
+                conn.execute("ALTER TABLE posts ADD COLUMN payload_json TEXT")
+            if not self._column_exists(conn, "snapshots", "error_details_json"):
+                conn.execute("ALTER TABLE snapshots ADD COLUMN error_details_json TEXT")
 
             conn.execute(
                 """
@@ -151,6 +158,7 @@ class HistoryStore:
         video = data.get("video") if isinstance(data.get("video"), dict) else {}
         extracted_at = _utc_now_iso() if cache_hit else str(data.get("extracted_at_utc") or _utc_now_iso())
         video_id = data.get("video_id")
+        payload_json = json.dumps(data, ensure_ascii=False)
         now = _utc_now_iso()
 
         with self._connect() as conn:
@@ -202,8 +210,8 @@ class HistoryStore:
                     """
                     INSERT INTO posts (
                         video_id, canonical_url, resolved_url, author_unique_id, author_nickname,
-                        description, create_time_iso_utc, first_seen_utc, last_seen_utc
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        description, create_time_iso_utc, payload_json, first_seen_utc, last_seen_utc
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(video_id) DO UPDATE SET
                         canonical_url=excluded.canonical_url,
                         resolved_url=excluded.resolved_url,
@@ -211,6 +219,7 @@ class HistoryStore:
                         author_nickname=COALESCE(excluded.author_nickname, posts.author_nickname),
                         description=COALESCE(excluded.description, posts.description),
                         create_time_iso_utc=COALESCE(excluded.create_time_iso_utc, posts.create_time_iso_utc),
+                        payload_json=COALESCE(excluded.payload_json, posts.payload_json),
                         last_seen_utc=excluded.last_seen_utc
                     """,
                     (
@@ -221,6 +230,7 @@ class HistoryStore:
                         author.get("nickname"),
                         data.get("description"),
                         data.get("create_time_iso_utc"),
+                        payload_json,
                         now,
                         now,
                     ),
@@ -233,16 +243,18 @@ class HistoryStore:
         region_hint: str,
         error_code: str,
         error_message: str,
+        error_details: dict[str, Any] | None = None,
         track_id: int | None = None,
         run_source: str = "manual",
     ) -> None:
+        error_details_json = json.dumps(error_details, ensure_ascii=False) if error_details else None
         with self._connect() as conn:
             conn.execute(
                 """
                 INSERT INTO snapshots (
                     request_id, status, region_hint, input_url, extracted_at_utc, cache_hit,
-                    error_code, error_message, track_id, run_source
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    error_code, error_message, error_details_json, track_id, run_source
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     request_id,
@@ -253,6 +265,7 @@ class HistoryStore:
                     0,
                     error_code,
                     error_message,
+                    error_details_json,
                     track_id,
                     run_source,
                 ),
@@ -430,6 +443,29 @@ class HistoryStore:
             )
             return cursor.rowcount > 0
 
+    def get_post_payload(self, video_id: str) -> dict[str, Any] | None:
+        if not str(video_id or "").strip():
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT payload_json
+                FROM posts
+                WHERE video_id = ?
+                """,
+                (video_id,),
+            ).fetchone()
+        if not row:
+            return None
+        payload_json = row["payload_json"]
+        if not payload_json:
+            return None
+        try:
+            payload = json.loads(payload_json)
+        except json.JSONDecodeError:
+            return None
+        return payload if isinstance(payload, dict) else None
+
     def get_track_trend(self, job_id: int, limit: int = 400) -> dict[str, Any]:
         safe_limit = max(1, min(limit, 1000))
         with self._connect() as conn:
@@ -505,6 +541,7 @@ class HistoryStore:
                     author_unique_id, author_nickname, description, likes, comments, views, shares, favorites,
                     video_cover, video_dynamic_cover, video_duration_seconds, video_width, video_height, video_ratio,
                     create_time_iso_utc, extracted_at_utc, source_script, fetch_method, cache_hit, error_code, error_message,
+                    error_details_json,
                     track_id, run_source
                 FROM snapshots
                 ORDER BY id DESC
@@ -512,7 +549,19 @@ class HistoryStore:
                 """,
                 (safe_limit,),
             ).fetchall()
-        return [dict(row) for row in rows]
+        records: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            raw_details = item.get("error_details_json")
+            if raw_details:
+                try:
+                    item["error_details"] = json.loads(raw_details)
+                except json.JSONDecodeError:
+                    item["error_details"] = None
+            else:
+                item["error_details"] = None
+            records.append(item)
+        return records
 
     def export_recent_csv(self, limit: int = 200) -> str:
         records = self.get_recent(limit=limit)

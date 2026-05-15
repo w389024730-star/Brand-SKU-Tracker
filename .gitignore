@@ -7,3 +7,6 @@ __pycache__/
 data/
 backups/
 *.db
+start_local.secret.ps1
+.codex_start_server.ps1
+.env.local
